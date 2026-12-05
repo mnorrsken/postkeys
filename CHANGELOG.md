@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.30.1] - 2026-12-05
+
+### Changed
+- **Dependency bumps (dependabot)** — Go modules: `github.com/jackc/pgx/v5` 5.12.0 → 5.13.0 (#44), `github.com/redis/go-redis/v9` 9.23.0 → 9.24.1 (#45), which also moves `golang.org/x/sys` 0.48.0 → 0.50.0. GitHub Actions: `docker/login-action` v4.7.0 → v4.8.0 (#43).
+
 ## [0.30.0] - 2026-11-09
 
 ### Added
