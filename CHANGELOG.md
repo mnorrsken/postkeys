@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.30.3] - 2026-12-28
+
+### Fixed
+- **busybox CVE-2026-124747 in the image** — the image build now installs Alpine's own updates, because `alpine:latest` can be older than its security fixes. The scan of the v0.30.2 image failed on this, so v0.30.2 has an image and a chart but no GitHub release.
+
 ## [0.30.2] - 2026-12-28
 
 ### Fixed

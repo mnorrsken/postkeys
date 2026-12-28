@@ -13,7 +13,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o postkeys ./c
 
 FROM alpine:latest
 
-RUN apk --no-cache add ca-certificates
+# upgrade: alpine:latest can be older than its own security fixes
+RUN apk --no-cache upgrade && apk --no-cache add ca-certificates
 
 WORKDIR /app
 
