@@ -49,6 +49,56 @@ func newK8sClient(podName, namespace string) (*k8sClient, error) {
 	}, nil
 }
 
+// podState is what the election needs to know about its own pod.
+type podState struct {
+	ready    bool // condition Ready is True, so a Service may send it traffic
+	labelled bool // has the label postkeys/role=leader
+}
+
+// getPod reads this pod's state from the API server.
+func (c *k8sClient) getPod(ctx context.Context) (podState, error) {
+	url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s", c.apiURL, c.namespace, c.podName)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return podState{}, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.token)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return podState{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, resp.Body) //nolint:errcheck
+		return podState{}, fmt.Errorf("kubernetes API returned %d", resp.StatusCode)
+	}
+
+	var pod struct {
+		Metadata struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"metadata"`
+		Status struct {
+			Conditions []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+			} `json:"conditions"`
+		} `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&pod); err != nil {
+		return podState{}, fmt.Errorf("decode pod: %w", err)
+	}
+
+	state := podState{labelled: pod.Metadata.Labels["postkeys/role"] == "leader"}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == "Ready" {
+			state.ready = cond.Status == "True"
+		}
+	}
+	return state, nil
+}
+
 // setLeaderLabel sets or removes the postkeys/role label on this pod.
 func (c *k8sClient) setLeaderLabel(ctx context.Context, leader bool) error {
 	var value interface{} = "leader"

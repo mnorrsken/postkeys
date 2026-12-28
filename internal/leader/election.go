@@ -6,6 +6,11 @@
 // Leadership is tracked via a coordination.k8s.io/v1 Lease object, so it survives
 // PostgreSQL failovers (CNPG primary switchovers) completely — the Lease lives in
 // the Kubernetes API server and is unaffected by database outages.
+//
+// Only a pod that Kubernetes reports as Ready may lead. The Service sends no
+// traffic to a pod that is not ready, and such a pod can still run and renew
+// its Lease: when the kubelet stops, its node goes NotReady but its containers
+// live on. So a leader that is not ready hands the Lease over.
 package leader
 
 import (
@@ -34,6 +39,14 @@ const (
 	// leader and takeover attempts by standbys).
 	retryPeriod = 2 * time.Second
 
+	// notReadyGrace is how long a leader's own pod may be not ready before it
+	// surrenders the Lease, so a single slow readiness probe moves nothing.
+	notReadyGrace = 5 * time.Second
+
+	// podTimeout bounds the look at our own pod. It has its own limit so a slow
+	// answer does not use up the time to renew the Lease.
+	podTimeout = 1 * time.Second
+
 	// stopTimeout bounds how long Stop() waits when surrendering the lease.
 	stopTimeout = 2 * time.Second
 )
@@ -41,6 +54,7 @@ const (
 // k8sOps is the minimal set of Kubernetes operations the election needs.
 // Satisfied by *k8sClient; abstracted to keep unit tests fast.
 type k8sOps interface {
+	getPod(ctx context.Context) (podState, error)
 	getLease(ctx context.Context, name string) (*lease, int, error)
 	createLease(ctx context.Context, name string, durationSeconds int32, now time.Time) (*lease, int, error)
 	updateLease(ctx context.Context, l *lease) (*lease, int, error)
@@ -54,6 +68,9 @@ type Election struct {
 
 	isLeader  atomic.Bool
 	lastRenew time.Time // wall-clock of the most recent successful renewal
+
+	notReadySince time.Time // when we first saw our own pod not ready; zero while it is ready
+	podUnknown    bool      // the last look at our own pod failed
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -131,8 +148,21 @@ func (e *Election) run(ctx context.Context) {
 
 // tick runs one iteration of the election loop.
 func (e *Election) tick(ctx context.Context) {
+	pod, known := e.observePod(ctx)
+
 	opCtx, cancel := context.WithTimeout(ctx, retryPeriod)
 	defer cancel()
+
+	if known {
+		e.syncLabel(opCtx, pod)
+		if !e.mayLead(pod, time.Now()) {
+			if e.isLeader.Load() {
+				log.Println("Leader election: this pod is not ready, handing over leadership")
+				e.surrender(opCtx)
+			}
+			return
+		}
+	}
 
 	wasLeader := e.isLeader.Load()
 	acquired, err := e.attempt(opCtx)
@@ -172,6 +202,50 @@ func (e *Election) tick(ctx context.Context) {
 		log.Printf("Leader election: lost leadership (renew exceeded grace window): %v", err)
 	} else {
 		log.Println("Leader election: lost leadership (taken by another holder)")
+	}
+}
+
+// observePod looks at our own pod. It returns false when that fails: the
+// election then goes on without knowing whether the pod is ready.
+func (e *Election) observePod(ctx context.Context) (podState, bool) {
+	podCtx, cancel := context.WithTimeout(ctx, podTimeout)
+	defer cancel()
+
+	pod, err := e.k8s.getPod(podCtx)
+	if err != nil {
+		if !e.podUnknown && ctx.Err() == nil {
+			log.Printf("Leader election: cannot read own pod, readiness is not checked: %v", err)
+		}
+		e.podUnknown = true
+		return podState{}, false
+	}
+	e.podUnknown = false
+	return pod, true
+}
+
+// mayLead reports whether this pod may take or keep the Lease. A standby must
+// be ready; a leader may be not ready for notReadyGrace.
+func (e *Election) mayLead(pod podState, now time.Time) bool {
+	if pod.ready {
+		e.notReadySince = time.Time{}
+		return true
+	}
+	if e.notReadySince.IsZero() {
+		e.notReadySince = now
+	}
+	return e.isLeader.Load() && now.Sub(e.notReadySince) < notReadyGrace
+}
+
+// syncLabel repairs a label that does not match our role, left by a failed
+// patch or by an earlier container of this pod. A former leader that becomes
+// ready again with the label would get traffic next to the new leader.
+func (e *Election) syncLabel(ctx context.Context, pod podState) {
+	isLeader := e.isLeader.Load()
+	if pod.labelled == isLeader {
+		return
+	}
+	if err := e.k8s.setLeaderLabel(ctx, isLeader); err != nil {
+		log.Printf("Leader election: failed to correct leader label: %v", err)
 	}
 }
 
@@ -246,7 +320,8 @@ func (e *Election) attempt(ctx context.Context) (bool, error) {
 	return false, updateErr
 }
 
-// surrender is a best-effort release of the Lease on shutdown. It zeroes the
+// surrender is a best-effort release of the Lease, on shutdown or when this pod
+// is not ready. If it fails, the Lease expires by itself. It zeroes the
 // holder and backdates renewTime so the next standby's tick takes over
 // immediately. Also removes the pod label.
 func (e *Election) surrender(ctx context.Context) {
@@ -259,7 +334,7 @@ func (e *Election) surrender(ctx context.Context) {
 		}
 	}
 	if labelErr := e.k8s.setLeaderLabel(ctx, false); labelErr != nil {
-		log.Printf("Leader election: failed to remove leader label on shutdown: %v", labelErr)
+		log.Printf("Leader election: failed to remove leader label: %v", labelErr)
 	}
 	e.isLeader.Store(false)
 }

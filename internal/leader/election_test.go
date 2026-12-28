@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,9 @@ type fakeK8s struct {
 	lease   *lease
 	labels  map[string]bool // podName → leader label currently set
 	podName string
+
+	notReady    bool  // the pod's condition Ready is not True
+	forcePodErr error // if non-nil, getPod returns it
 
 	// forceGetErr, if non-nil, makes getLease return that error.
 	forceGetErr error
@@ -83,6 +87,15 @@ func (f *fakeK8s) updateLease(_ context.Context, l *lease) (*lease, int, error) 
 	f.lease = &updated
 	cp := *f.lease
 	return &cp, http.StatusOK, nil
+}
+
+func (f *fakeK8s) getPod(_ context.Context) (podState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.forcePodErr != nil {
+		return podState{}, f.forcePodErr
+	}
+	return podState{ready: !f.notReady, labelled: f.labels[f.podName]}, nil
 }
 
 func (f *fakeK8s) setLeaderLabel(_ context.Context, leader bool) error {
@@ -242,6 +255,191 @@ func TestTick_GraceWindowAbsorbsTransientFailure(t *testing.T) {
 	}
 	if f.hasLabel() {
 		t.Fatal("label should be removed after grace window expiry")
+	}
+}
+
+// fakePeer is a second pod that sees the same Lease as fakeK8s.
+type fakePeer struct {
+	*fakeK8s
+	name string
+}
+
+func (p *fakePeer) getPod(_ context.Context) (podState, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return podState{ready: true, labelled: p.labels[p.name]}, nil
+}
+
+func (p *fakePeer) setLeaderLabel(_ context.Context, leader bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.labels[p.name] = leader
+	return nil
+}
+
+// The kubelet of the leader's node stops: the pod runs on and reaches the API,
+// but it is not ready, so the Service sends it nothing.
+func TestTick_NotReadyLeaderHandsOver(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeK8s("pod-a")
+	a := newTestElection("pod-a", f)
+	b := newTestElection("pod-b", &fakePeer{fakeK8s: f, name: "pod-b"})
+
+	a.tick(ctx)
+	b.tick(ctx)
+	if !a.IsLeader() || b.IsLeader() {
+		t.Fatal("expected pod-a to lead")
+	}
+
+	// A short time not ready changes nothing.
+	f.notReady = true
+	a.tick(ctx)
+	b.tick(ctx)
+	if !a.IsLeader() || b.IsLeader() || !f.hasLabel() {
+		t.Fatal("pod-a must keep the lease within the grace time")
+	}
+
+	a.notReadySince = time.Now().Add(-notReadyGrace)
+	a.tick(ctx)
+	if a.IsLeader() || f.hasLabel() {
+		t.Fatal("pod-a must give up the lease and the label")
+	}
+	a.tick(ctx)
+	if a.IsLeader() {
+		t.Fatal("pod-a must not take the lease back while it is not ready")
+	}
+	b.tick(ctx)
+	if !b.IsLeader() || !f.labels["pod-b"] {
+		t.Fatal("pod-b must take over at once")
+	}
+
+	// Ready again: pod-a stays a standby.
+	f.notReady = false
+	a.tick(ctx)
+	if a.IsLeader() || f.hasLabel() || *f.lease.Spec.HolderIdentity != "pod-b" {
+		t.Fatal("pod-a must not take the lease from pod-b")
+	}
+}
+
+func TestTick_GraceStartsAgainAfterReady(t *testing.T) {
+	f := newFakeK8s("pod-a")
+	e := newTestElection("pod-a", f)
+	e.tick(context.Background())
+
+	e.notReadySince = time.Now().Add(-notReadyGrace + time.Second)
+	e.tick(context.Background())
+	f.notReady = true
+	e.tick(context.Background())
+	if !e.IsLeader() || time.Since(e.notReadySince) > time.Second {
+		t.Fatal("being ready must reset the grace time")
+	}
+}
+
+func TestTick_NotReadyPodLeadsOnceReady(t *testing.T) {
+	f := newFakeK8s("pod-a")
+	f.notReady = true
+	e := newTestElection("pod-a", f)
+	e.tick(context.Background())
+	if e.IsLeader() || f.lease != nil {
+		t.Fatal("a pod that is not ready must not take the lease")
+	}
+	f.notReady = false
+	e.tick(context.Background())
+	if !e.IsLeader() || !f.hasLabel() {
+		t.Fatal("expected to lead once ready")
+	}
+}
+
+// Without an answer about the pod the election works by the Lease alone.
+func TestTick_UnknownReadinessKeepsLeading(t *testing.T) {
+	f := newFakeK8s("pod-a")
+	f.forcePodErr = errors.New("forbidden")
+	e := newTestElection("pod-a", f)
+	e.tick(context.Background())
+	e.notReadySince = time.Now().Add(-time.Hour)
+	e.tick(context.Background())
+	if !e.IsLeader() || !f.hasLabel() {
+		t.Fatal("expected to lead by the lease alone")
+	}
+}
+
+func TestTick_FailedSurrenderLetsLeaseExpire(t *testing.T) {
+	f := newFakeK8s("pod-a")
+	e := newTestElection("pod-a", f)
+	e.tick(context.Background())
+	renewed := *f.lease.Spec.RenewTime
+
+	f.notReady = true
+	f.forceUpdateErr = errors.New("api server unreachable")
+	e.notReadySince = time.Now().Add(-notReadyGrace)
+	e.tick(context.Background())
+	f.forceUpdateErr = nil
+	e.tick(context.Background())
+	if e.IsLeader() || f.hasLabel() {
+		t.Fatal("expected to stop leading")
+	}
+	if got := *f.lease.Spec.RenewTime; got != renewed {
+		t.Fatalf("lease renewed at %s, must be left to expire", got)
+	}
+}
+
+func TestTick_CorrectsLabel(t *testing.T) {
+	f := newFakeK8s("pod-b")
+	now := time.Now()
+	f.lease = &lease{
+		Metadata: leaseMetadata{Name: leaseName, ResourceVersion: "1"},
+		Spec: leaseSpec{
+			HolderIdentity:       strPtr("pod-a"),
+			LeaseDurationSeconds: int32Ptr(15),
+			RenewTime:            strPtr(microTime(now)),
+		},
+	}
+	f.labels["pod-b"] = true
+	e := newTestElection("pod-b", f)
+	e.tick(context.Background())
+	if f.hasLabel() {
+		t.Fatal("a standby must not keep the leader label")
+	}
+
+	f.lease.Spec.HolderIdentity = strPtr("")
+	f.lease.Spec.RenewTime = strPtr(microTime(time.Unix(0, 0)))
+	e.tick(context.Background())
+	f.labels["pod-b"] = false
+	e.tick(context.Background())
+	if !e.IsLeader() || !f.hasLabel() {
+		t.Fatal("a leader without the label must set it again")
+	}
+}
+
+func TestGetPod(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		want    podState
+		wantErr bool
+	}{
+		{"ready leader", 200, `{"metadata":{"labels":{"postkeys/role":"leader"}},"status":{"conditions":[{"type":"ContainersReady","status":"False"},{"type":"Ready","status":"True"}]}}`, podState{ready: true, labelled: true}, false},
+		{"node lost", 200, `{"metadata":{"labels":{"postkeys/role":"leader"}},"status":{"conditions":[{"type":"Ready","status":"False"},{"type":"ContainersReady","status":"True"}]}}`, podState{labelled: true}, false},
+		{"no conditions yet", 200, `{"metadata":{},"status":{}}`, podState{}, false},
+		{"forbidden", 403, `{"kind":"Status"}`, podState{}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/ns/pods/pod-a" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+			c := &k8sClient{podName: "pod-a", namespace: "ns", apiURL: srv.URL, client: srv.Client()}
+			got, err := c.getPod(context.Background())
+			if (err != nil) != tt.wantErr || got != tt.want {
+				t.Errorf("getPod = %+v, %v; want %+v, error %v", got, err, tt.want, tt.wantErr)
+			}
+		})
 	}
 }
 

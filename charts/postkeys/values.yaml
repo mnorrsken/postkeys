@@ -98,6 +98,7 @@ traceLevel: 0
 # and labels its own pod with postkeys/role=leader. The Service selector includes
 # this label so traffic routes exclusively to the leader, ensuring cache coherency.
 # All pods remain ready (TCP probe), so Deployments and ArgoCD report healthy.
+# A leader whose pod is not ready (such as on a lost node) hands over to a standby.
 # Requires serviceAccount.create=true (creates RBAC for pod label patching).
 leaderElection:
   enabled: false

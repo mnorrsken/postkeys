@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.30.2] - 2026-12-28
+
+### Fixed
+- **A leader on a node whose kubelet stopped blocked the failover** — its container still ran and renewed the Lease, but the pod was not ready, so the Service had no endpoint until the node was back. The leader now reads its own pod: when that is not ready for 5 seconds, it gives up the Lease and a standby takes over. A pod that is not ready no longer takes the Lease, so a first start can take up to 2 seconds longer. No new RBAC: the chart already allows `get` on pods. If the pod cannot be read, the election works as before.
+- **A wrong `postkeys/role` label is corrected** — after a failed patch or a container restart, a standby could keep the leader label and get traffic, or a leader could run without it.
+
 ## [0.30.1] - 2026-12-05
 
 ### Changed
